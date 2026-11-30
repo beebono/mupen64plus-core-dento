@@ -1,3 +1,10 @@
+# mupen64plus-core-dento
+
+A fork of mupen64plus-core for aarch64 retro handhelds, used by [mupen64plus-pow2](https://github.com/beebono/mupen64plus-pow2). What it adds to upstream
+(the arm64 new dynarec's linked exits and jump lookup, the RDP and RSP timing options of the `Core` section, the built-in plugin table of `make static`)
+is described in pow2's `docs/core.md`. aarch64 builds use the arm64 new dynarec (`NEW_DYNAREC=4`); the make option list below says `NEW_DYNAREC=1`
+for upstream's first variant. The rest of this file is upstream's README.
+
 # Mupen64Plus-Core README
 
 [![GitHub Actions Build Status](https://github.com/mupen64plus/mupen64plus-core/actions/workflows/build.yml/badge.svg?branch=master)](https://github.com/mupen64plus/mupen64plus-core/actions)
