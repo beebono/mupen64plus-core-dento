@@ -126,6 +126,16 @@ static int   l_FrameAdvance = 0;         // variable to check if we pause on nex
 static int   l_MainSpeedLimit = 1;       // insert delay during vi_interrupt to keep speed at real-time
 static uint32_t l_FullSyncDelayMin = 0;  // Core[RdpFullSyncDelay] / Core[RdpFullSyncDelayMax]: the range adapt_full_sync_delay moves in
 static uint32_t l_FullSyncDelayMax = 0;
+/* During netplay the cart / 64DD RTC runs from player 1's clock at start plus emulated time (netplay_rtc_time). */
+static unsigned int l_NetplayViRate = 60;
+static time_t netplay_clock_get_time(void* clock)
+{
+    return (time_t)netplay_rtc_time(*(const unsigned int*)clock);
+}
+static const struct clock_backend_interface l_iclock_netplay = { netplay_clock_get_time };
+#define RTC_ICLOCK (netplay_is_init() ? &l_iclock_netplay : &g_iclock_ctime_plus_delta)
+#define RTC_CLOCK (netplay_is_init() ? (void*)&l_NetplayViRate : NULL)
+
 static uint32_t l_ClockScaleMin = 0;     // Core[RdpClockScale] / Core[RdpClockScaleMax] in permille: the range when the video plugin estimates the RDP's time
 static uint32_t l_ClockScaleMax = 0;
 
@@ -740,6 +750,9 @@ m64p_error main_core_state_query(m64p_core_param param, int *rval)
         case M64CORE_INPUT_GAMESHARK:
             *rval = event_gameshark_active();
             break;
+        case M64CORE_NETPLAY_ACTIVE:
+            *rval = netplay_is_init();
+            break;
         // these are only used for callbacks; they cannot be queried or set
         case M64CORE_SCREENSHOT_CAPTURED:
         case M64CORE_STATE_LOADCOMPLETE:
@@ -908,6 +921,9 @@ int main_volume_get_muted(void)
 
 m64p_error main_reset(int do_hard_reset)
 {
+    if (netplay_is_init())      /* the other players would not reset */
+        return M64ERR_INVALID_STATE;
+
     if (do_hard_reset) {
         hard_reset_device(&g_dev);
     }
@@ -985,6 +1001,8 @@ static void adapt_full_sync_delay(double sleepTime)
     uint32_t lo = model ? l_ClockScaleMin : l_FullSyncDelayMin, hi = model ? l_ClockScaleMax : l_FullSyncDelayMax;
     uint32_t v = model ? g_dev.dp.clock_scale : g_dev.dp.full_sync_delay, up, down;
     if (!l_MainSpeedLimit || l_SpeedFactor != 100 || l_FullSyncDelayMax <= l_FullSyncDelayMin || hi <= lo)
+        return;
+    if (netplay_is_init())      /* the delay would follow each player's own wall clock: they desync */
         return;
     up = (hi - lo) / 75 ? (hi - lo) / 75 : 1;
     down = (hi - lo) / 15 ? (hi - lo) / 15 : 1;
@@ -1597,7 +1615,7 @@ void main_change_gb_cart(int control_id)
     init_gb_cart(gb_cart,
             data, init_gb_rom, release_gb_rom,
             data, init_gb_ram, release_gb_ram,
-            NULL, &g_iclock_ctime_plus_delta,
+            RTC_CLOCK, RTC_ICLOCK,
             &data->control_id, &g_irumble_backend_plugin_compat,
             data->gbcam_backend, data->igbcam_backend);
 
@@ -1703,8 +1721,42 @@ m64p_error main_run(void)
     if (si_dma_duration < 0)
         si_dma_duration = ROM_SETTINGS.sidmaduration;
 
-    //During netplay, player 1 is the source of truth for these settings
-    netplay_sync_settings(&count_per_op, &count_per_op_denom_pot, &disable_extra_mem, &si_dma_duration, &emumode, &no_compiled_jump);
+    //During netplay, player 1 is the source of truth for these settings; the others also check the ROM and the build
+    if (netplay_is_init())
+    {
+        struct netplay_settings ns;
+        memset(&ns, 0, sizeof(ns));
+        ns.count_per_op = count_per_op;
+        ns.count_per_op_denom_pot = count_per_op_denom_pot;
+        ns.disable_extra_mem = disable_extra_mem;
+        ns.si_dma_duration = si_dma_duration;
+        ns.emumode = emumode;
+        ns.no_compiled_jump = no_compiled_jump;
+        ns.rsp_resume_delay = rsp_resume_delay;
+        ns.rsp_gfx_task_delay = rsp_gfx_task_delay;
+        ns.rdp_full_sync_delay = rdp_full_sync_delay;
+        ns.rdp_clock_scale = l_ClockScaleMin;
+        ns.rtc_base = (int64_t)time(NULL);
+        memcpy(ns.rom_md5, ROM_SETTINGS.MD5, sizeof(ns.rom_md5));
+        ns.build_id = netplay_build_id();
+        if (netplay_sync_settings(&ns) != 0)
+            return M64ERR_INCOMPATIBLE;
+        count_per_op = ns.count_per_op;
+        count_per_op_denom_pot = ns.count_per_op_denom_pot;
+        disable_extra_mem = ns.disable_extra_mem;
+        si_dma_duration = ns.si_dma_duration;
+        emumode = ns.emumode;
+        no_compiled_jump = ns.no_compiled_jump;
+        rsp_resume_delay = ns.rsp_resume_delay;
+        rsp_gfx_task_delay = ns.rsp_gfx_task_delay;
+        rdp_full_sync_delay = ns.rdp_full_sync_delay;
+        l_ClockScaleMin = ns.rdp_clock_scale;
+        /* fixed: adapt_full_sync_delay is off during netplay */
+        l_FullSyncDelayMin = rdp_full_sync_delay ? rdp_full_sync_delay : 4000;
+        l_FullSyncDelayMax = l_FullSyncDelayMin;
+        l_ClockScaleMax = l_ClockScaleMin;
+        l_NetplayViRate = vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype);
+    }
 
     rdram_size = (disable_extra_mem == 0) ? 0x800000 : 0x400000;
 
@@ -1775,7 +1827,7 @@ m64p_error main_run(void)
     /* try to load DD disk first, if that succeeds, pass the region to load_dd_rom */
     if (load_dd_disk(&dd_disk, &dd_idisk))
     {
-        dd_rtc_iclock = &g_iclock_ctime_plus_delta;
+        dd_rtc_iclock = RTC_ICLOCK;
         load_dd_rom((uint8_t*)mem_base_u32(g_mem_base, MM_DD_ROM), &dd_rom_size, &dd_disk.region);
     }
     else
@@ -1906,7 +1958,7 @@ m64p_error main_run(void)
                     init_gb_cart(&g_dev.gb_carts[i],
                             &l_gb_carts_data[i], init_gb_rom, release_gb_rom,
                             &l_gb_carts_data[i], init_gb_ram, release_gb_ram,
-                            NULL, &g_iclock_ctime_plus_delta,
+                            RTC_CLOCK, RTC_ICLOCK,
                             &l_gb_carts_data[i].control_id, &g_irumble_backend_plugin_compat,
                             l_gb_carts_data[i].gbcam_backend, l_gb_carts_data[i].igbcam_backend);
 
@@ -1966,14 +2018,14 @@ m64p_error main_run(void)
                 rdram_size,
                 joybus_devices, ijoybus_devices,
                 vi_clock_from_tv_standard(ROM_PARAMS.systemtype), vi_expected_refresh_rate_from_tv_standard(ROM_PARAMS.systemtype),
-                NULL, &g_iclock_ctime_plus_delta,
+                RTC_CLOCK, RTC_ICLOCK,
                 g_rom_size,
                 eeprom_type,
                 &eep, &g_ifile_storage,
                 flashram_type,
                 &fla, &g_ifile_storage,
                 &sra, &g_ifile_storage,
-                NULL, dd_rtc_iclock,
+                RTC_CLOCK, dd_rtc_iclock,
                 dd_rom_size,
                 &dd_disk, dd_idisk);
     set_rsp_resume_delay(&g_dev.sp, rsp_resume_delay);

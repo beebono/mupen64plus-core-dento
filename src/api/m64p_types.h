@@ -139,6 +139,8 @@ typedef enum {
   M64CORE_STATE_LOADCOMPLETE,
   M64CORE_STATE_SAVECOMPLETE,
   M64CORE_SCREENSHOT_CAPTURED,
+  M64CORE_NETPLAY_ACTIVE,       /* pow2 (dento): query only; 1 while a netplay session is initialised (plugins pin
+                                   their emulation-visible options from RomOpen on) */
 } m64p_core_param;
 
 typedef enum {

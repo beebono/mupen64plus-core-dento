@@ -19,7 +19,7 @@
  *   51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA.          *
  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
-#define SETTINGS_SIZE 24
+#define SETTINGS_SIZE 88   /* struct netplay_settings on the wire; upstream: 24 */
 #define NETPLAY_MAX_PENDING_EVENTS 255
 
 #define M64P_CORE_PROTOTYPES 1
@@ -50,6 +50,8 @@ static struct controller_input_compat *l_cin_compats;
 static uint8_t l_plugin[4];
 static uint8_t l_buffer_target;
 static uint8_t l_player_lag[4];
+static int64_t l_rtc_base;
+static SDLNet_SocketSet l_socket_set;
 
 //UDP packets
 static UDPpacket *l_request_input_packet;
@@ -157,6 +159,13 @@ m64p_error netplay_start(const char* host, int port)
 
     l_canFF = 0;
     l_netplay_controller = 0;
+    l_socket_set = SDLNet_AllocSocketSet(1);
+    if (l_socket_set != NULL && SDLNet_UDP_AddSocket(l_socket_set, l_udpSocket) < 0)
+    {
+        SDLNet_FreeSocketSet(l_socket_set);
+        l_socket_set = NULL;
+    }
+
     l_netplay_is_init = 1;
     l_spectator = 1;
     l_vi_counter = 0;
@@ -192,6 +201,11 @@ m64p_error netplay_stop()
         SDLNet_Write32(l_reg_id, &output_data[1]);
         SDLNet_TCP_Send(l_tcpSocket, &output_data[0], 5);
 
+        if (l_socket_set != NULL)
+        {
+            SDLNet_FreeSocketSet(l_socket_set);
+            l_socket_set = NULL;
+        }
         SDLNet_UDP_Unbind(l_udpSocket, l_udpChannel);
         SDLNet_UDP_Close(l_udpSocket);
         SDLNet_TCP_Close(l_tcpSocket);
@@ -273,27 +287,6 @@ static int check_valid(uint8_t control_id, uint32_t count)
         current = current->next;
     }
     return 0;
-}
-
-static int netplay_require_response(void* opaque)
-{
-    //This function runs inside a thread.
-    //It runs if our local buffer size is 0 (we need to execute a key event, but we don't have the data we need).
-    //We basically beg the server for input data.
-    //After 10 seconds a timeout occurs, we assume we have lost connection to the server.
-    uint8_t control_id = *(uint8_t*)opaque;
-    uint32_t timeout = SDL_GetTicks() + 10000;
-    while (!check_valid(control_id, l_cin_compats[control_id].netplay_count))
-    {
-        if (SDL_GetTicks() > timeout)
-        {
-            l_udpChannel = -1;
-            return 0;
-        }
-        netplay_request_input(control_id);
-        SDL_Delay(5);
-    }
-    return 1;
 }
 
 static void netplay_process()
@@ -389,21 +382,37 @@ static void netplay_process()
 
 static int netplay_ensure_valid(uint8_t control_id)
 {
-    //This function makes sure we have data for a certain event
-    //If we don't have the data, it will create a new thread that will request the data
+    //This function makes sure we have data for a certain event.
+    //Without it, we ask the server again every 5 ms and wait for its packets on the socket, on this thread (upstream started
+    //a thread for each missing event). After 10 seconds we assume we have lost connection to the server.
     if (check_valid(control_id, l_cin_compats[control_id].netplay_count))
         return 1;
 
     if (l_udpChannel == -1)
         return 0;
 
-    SDL_Thread* thread = SDL_CreateThread(netplay_require_response, "Netplay key request", &control_id);
-
-    while (!check_valid(control_id, l_cin_compats[control_id].netplay_count) && l_udpChannel != -1)
+    uint32_t start = SDL_GetTicks(), last_request = start;
+    for (;;)
+    {
+        uint32_t now = SDL_GetTicks();
+        if (now - start > 10000)
+        {
+            l_udpChannel = -1;
+            return 0;
+        }
+        if (now - last_request >= 5)
+        {
+            netplay_request_input(control_id);
+            last_request = now;
+        }
+        if (l_socket_set != NULL)
+            SDLNet_CheckSockets(l_socket_set, 5);
+        else
+            SDL_Delay(1);
         netplay_process();
-    int success;
-    SDL_WaitThread(thread, &success);
-    return success;
+        if (check_valid(control_id, l_cin_compats[control_id].netplay_count))
+            return 1;
+    }
 }
 
 static void netplay_delete_event(struct netplay_event* current, uint8_t control_id)
@@ -580,40 +589,110 @@ file_status_t netplay_read_storage(const char *filename, void *data, size_t size
     return ret;
 }
 
-void netplay_sync_settings(uint32_t *count_per_op, uint32_t *count_per_op_denom_pot, uint32_t *disable_extra_mem, int32_t *si_dma_duration, uint32_t *emumode, int32_t *no_compiled_jump)
+#ifndef NETPLAY_BUILD_ID
+/* the bundle passes one built from the superproject's and the components' commits and the target; a build without it
+ * only plays with the very same binary */
+#define NETPLAY_BUILD_ID __DATE__ " " __TIME__
+#endif
+
+uint64_t netplay_build_id(void)
+{
+    /* FNV-1a 64 of the build id string */
+    const char *p = NETPLAY_BUILD_ID;
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    while (*p)
+    {
+        h ^= (uint8_t)*p++;
+        h *= UINT64_C(0x100000001b3);
+    }
+    return h;
+}
+
+static void write64(uint64_t v, char *p)
+{
+    SDLNet_Write32((uint32_t)(v >> 32), p);
+    SDLNet_Write32((uint32_t)v, p + 4);
+}
+
+static uint64_t read64(const char *p)
+{
+    return ((uint64_t)SDLNet_Read32(p) << 32) | SDLNet_Read32(p + 4);
+}
+
+int netplay_sync_settings(struct netplay_settings *s)
 {
     if (!netplay_is_init())
-        return;
+        return 0;
 
     char output_data[SETTINGS_SIZE + 1];
-    uint8_t request;
+    char *d = &output_data[1];
     if (l_netplay_control[0] != -1) //player 1 is the source of truth for settings
     {
-        request = TCP_SEND_SETTINGS;
-        memcpy(&output_data[0], &request, 1);
-        SDLNet_Write32(*count_per_op, &output_data[1]);
-        SDLNet_Write32(*count_per_op_denom_pot, &output_data[5]);
-        SDLNet_Write32(*disable_extra_mem, &output_data[9]);
-        SDLNet_Write32(*si_dma_duration, &output_data[13]);
-        SDLNet_Write32(*emumode, &output_data[17]);
-        SDLNet_Write32(*no_compiled_jump, &output_data[21]);
+        output_data[0] = TCP_SEND_SETTINGS;
+        SDLNet_Write32(s->count_per_op, &d[0]);
+        SDLNet_Write32(s->count_per_op_denom_pot, &d[4]);
+        SDLNet_Write32(s->disable_extra_mem, &d[8]);
+        SDLNet_Write32(s->si_dma_duration, &d[12]);
+        SDLNet_Write32(s->emumode, &d[16]);
+        SDLNet_Write32(s->no_compiled_jump, &d[20]);
+        SDLNet_Write32(s->rsp_resume_delay, &d[24]);
+        SDLNet_Write32(s->rsp_gfx_task_delay, &d[28]);
+        SDLNet_Write32(s->rdp_full_sync_delay, &d[32]);
+        SDLNet_Write32(s->rdp_clock_scale, &d[36]);
+        write64((uint64_t)s->rtc_base, &d[40]);
+        memcpy(&d[48], s->rom_md5, 32);
+        write64(s->build_id, &d[80]);
         SDLNet_TCP_Send(l_tcpSocket, &output_data[0], SETTINGS_SIZE + 1);
+        l_rtc_base = s->rtc_base;
+        return 0;
     }
-    else
+
+    output_data[0] = TCP_RECEIVE_SETTINGS;
+    SDLNet_TCP_Send(l_tcpSocket, &output_data[0], 1);
+    int32_t recv = 0;
+    while (recv < SETTINGS_SIZE)
     {
-        request = TCP_RECEIVE_SETTINGS;
-        memcpy(&output_data[0], &request, 1);
-        SDLNet_TCP_Send(l_tcpSocket, &output_data[0], 1);
-        int32_t recv = 0;
-        while (recv < SETTINGS_SIZE)
-            recv += SDLNet_TCP_Recv(l_tcpSocket, &output_data[recv], SETTINGS_SIZE - recv);
-        *count_per_op = SDLNet_Read32(&output_data[0]);
-        *count_per_op_denom_pot = SDLNet_Read32(&output_data[4]);
-        *disable_extra_mem = SDLNet_Read32(&output_data[8]);
-        *si_dma_duration = SDLNet_Read32(&output_data[12]);
-        *emumode = SDLNet_Read32(&output_data[16]);
-        *no_compiled_jump = SDLNet_Read32(&output_data[20]);
+        int r = SDLNet_TCP_Recv(l_tcpSocket, &d[recv], SETTINGS_SIZE - recv);
+        if (r <= 0)
+        {
+            DebugMessage(M64MSG_ERROR, "Netplay: lost the server while receiving the settings");
+            return -1;
+        }
+        recv += r;
     }
+
+    uint64_t build_id = read64(&d[80]);
+    if (build_id != s->build_id)
+    {
+        DebugMessage(M64MSG_ERROR, "Netplay: player 1 runs a different build (id %016llx, ours %016llx); both need the same binary",
+                     (unsigned long long)build_id, (unsigned long long)s->build_id);
+        return -1;
+    }
+    if (memcmp(&d[48], s->rom_md5, 32) != 0)
+    {
+        DebugMessage(M64MSG_ERROR, "Netplay: player 1 runs a different ROM (MD5 %.32s, ours %.32s)", &d[48], s->rom_md5);
+        return -1;
+    }
+
+    s->count_per_op = SDLNet_Read32(&d[0]);
+    s->count_per_op_denom_pot = SDLNet_Read32(&d[4]);
+    s->disable_extra_mem = SDLNet_Read32(&d[8]);
+    s->si_dma_duration = SDLNet_Read32(&d[12]);
+    s->emumode = SDLNet_Read32(&d[16]);
+    s->no_compiled_jump = SDLNet_Read32(&d[20]);
+    s->rsp_resume_delay = SDLNet_Read32(&d[24]);
+    s->rsp_gfx_task_delay = SDLNet_Read32(&d[28]);
+    s->rdp_full_sync_delay = SDLNet_Read32(&d[32]);
+    s->rdp_clock_scale = SDLNet_Read32(&d[36]);
+    s->rtc_base = (int64_t)read64(&d[40]);
+    l_rtc_base = s->rtc_base;
+    return 0;
+}
+
+int64_t netplay_rtc_time(unsigned int vi_rate)
+{
+    /* player 1's clock at start plus emulated time, the same on every player whenever the game reads it */
+    return l_rtc_base + (int64_t)(l_vi_counter / (vi_rate ? vi_rate : 60));
 }
 
 void netplay_check_sync(struct cp0* cp0)

@@ -26,7 +26,27 @@
 #include "device/pif/pif.h"
 #include "main/util.h"
 
-#define NETPLAY_CORE_VERSION 1
+/* 1: upstream (simple64). 0x504F0001: pow2, the settings exchange carries the core fork's timing settings, the RTC
+ * base, the ROM's MD5 and a build id (struct netplay_settings); not compatible with servers built for version 1. */
+#define NETPLAY_CORE_VERSION 0x504F0001
+
+/* What player 1 sends and the other players adopt (or check) before the game starts. */
+struct netplay_settings {
+    uint32_t count_per_op;
+    uint32_t count_per_op_denom_pot;
+    uint32_t disable_extra_mem;
+    int32_t si_dma_duration;
+    uint32_t emumode;
+    int32_t no_compiled_jump;
+    /* the core fork's timing (docs/core.md); the adaptive ranges are off during netplay, so the minimums are the values */
+    uint32_t rsp_resume_delay;
+    uint32_t rsp_gfx_task_delay;
+    uint32_t rdp_full_sync_delay;
+    uint32_t rdp_clock_scale;      /* permille */
+    int64_t rtc_base;              /* player 1's wall clock at start; the cart / 64DD RTC runs from it in emulated time */
+    char rom_md5[32];              /* checked, not adopted */
+    uint64_t build_id;             /* checked, not adopted */
+};
 
 struct netplay_event {
     uint32_t buttons;
@@ -47,7 +67,9 @@ void netplay_set_controller(uint8_t player);
 int netplay_is_init();
 int netplay_get_controller(uint8_t player);
 file_status_t netplay_read_storage(const char *filename, void *data, size_t size);
-void netplay_sync_settings(uint32_t *count_per_op, uint32_t *count_per_op_denom_pot, uint32_t *disable_extra_mem, int32_t *si_dma_duration, uint32_t *emumode, int32_t *no_compiled_jump);
+int netplay_sync_settings(struct netplay_settings *s);
+int64_t netplay_rtc_time(unsigned int vi_rate);
+uint64_t netplay_build_id(void);
 void netplay_check_sync(struct cp0* cp0);
 int netplay_next_controller();
 void netplay_read_registration(struct controller_input_compat* cin_compats);
@@ -96,8 +118,19 @@ static osal_inline file_status_t netplay_read_storage(const char *filename, void
     return 0;
 }
 
-static osal_inline void netplay_sync_settings(uint32_t *count_per_op, uint32_t *count_per_op_denom_pot, uint32_t *disable_extra_mem, int32_t *si_dma_duration, uint32_t *emumode, int32_t *no_compiled_jump)
+static osal_inline int netplay_sync_settings(struct netplay_settings *s)
 {
+    return 0;
+}
+
+static osal_inline int64_t netplay_rtc_time(unsigned int vi_rate)
+{
+    return 0;
+}
+
+static osal_inline uint64_t netplay_build_id(void)
+{
+    return 0;
 }
 
 static osal_inline void netplay_check_sync(struct cp0* cp0)
