@@ -30,7 +30,12 @@
 #include "backends/plugins_compat/plugins_compat.h"
 #include "netplay.h"
 
+#include <SDL.h>
+#if defined(WIN32) || defined(NETPLAY_SDL_NET)
 #include <SDL_net.h>
+#else
+#include "netplay_net.h"       /* SDL_net's API on POSIX sockets: no SDL2_net needed */
+#endif
 #if !defined(WIN32)
 #include <netinet/ip.h>
 #endif

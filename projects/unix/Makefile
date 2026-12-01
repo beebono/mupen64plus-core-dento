@@ -361,7 +361,7 @@ ifeq ($(origin SDL_CFLAGS) $(origin SDL_LDLIBS), undefined undefined)
   ifeq ($(shell $(PKG_CONFIG) --modversion sdl2 2>/dev/null),)
     $(error No SDL2 development libraries found!)
   endif
-  ifeq ($(NETPLAY), 1)
+  ifeq ($(NETPLAY_SDL_NET), 1)
     ifeq ($(shell $(PKG_CONFIG) --modversion SDL2_net 2>/dev/null),)
       $(error No SDL2_net development libraries found!)
     endif
@@ -644,6 +644,17 @@ endif
 ifeq ($(NETPLAY), 1)
 CFLAGS += -DM64P_NETPLAY
 SOURCE += $(SRCDIR)/main/netplay.c
+ifeq ($(OS), MINGW)
+  NETPLAY_SDL_NET = 1
+endif
+ifeq ($(NETPLAY_SDL_NET), 1)
+  CFLAGS += -DNETPLAY_SDL_NET
+else
+  SOURCE += $(SRCDIR)/main/netplay_net.c
+endif
+ifneq ($(NETPLAY_BUILD_ID),)
+  CFLAGS += -DNETPLAY_BUILD_ID='"$(NETPLAY_BUILD_ID)"'
+endif
 endif
 
 # source files for optional features
@@ -805,7 +816,9 @@ targets:
 	@echo "    WARNFLAGS=flag == compiler warning levels (default: -Wall)"
 	@echo "    PIC=(1|0)      == Force enable/disable of position independent code"
 	@echo "    OSD=(1|0)      == Enable/disable build of OpenGL On-screen display"
-	@echo "    NETPLAY=1      == Enable netplay functionality, requires SDL2_net"
+	@echo "    NETPLAY=1      == Enable netplay functionality (POSIX sockets; SDL2_net on Windows)"
+	@echo "    NETPLAY_SDL_NET=1 == netplay over SDL2_net instead of POSIX sockets"
+	@echo "    NETPLAY_BUILD_ID=str == netplay refuses a player 1 whose id differs (default: the compile date and time)"
 	@echo "    NEW_DYNAREC=1  == Replace dynamic recompiler with Ari64's experimental dynarec"
 	@echo "    KEYBINDINGS=0  == Disables the default keybindings"
 	@echo "    ACCURATE_FPU=1 == Enables accurate FPU behavior (i.e correct cause bits)"
