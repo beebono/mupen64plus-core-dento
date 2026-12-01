@@ -300,6 +300,7 @@ struct ll_entry
   u_short verified_first; // RDRAM pages (4K) the verified block lives in
   u_short verified_last;
   u_char verified_tlb; // reached through the TLB: the mapping must be unchanged too
+  uintptr_t verified_map; // that mapping (block_tlb_map)
 };
 
 /* linkage */
@@ -403,22 +404,20 @@ static struct ll_entry *jump_out[4096];
 static unsigned char restore_candidate[512];
 
 // A dirty block that verified identical to its copy stays verified until one of the RDRAM pages it lives in is
-// invalidated (invalidate_block, which every trapped store or cache-invalidating DMA goes through) or, for a
-// block reached through the TLB, until the TLB changes. Stamps are taken from one counter; a block is still
-// verified if every relevant stamp is <= the counter value it was verified at.
+// invalidated (invalidate_block, which every trapped store or cache-invalidating DMA goes through; a TLB write
+// that maps one of them writable without a trap counts as one) or, for a block reached through the TLB, until
+// its own pages are mapped elsewhere. Stamps are taken from one counter; a block is still verified if every
+// relevant stamp is <= the counter value it was verified at.
+// (One stamp for every TLB change made each of them compare every such block again: Conker's Bad Fur Day,
+// 40 000 compares and 25 MB a second, none of them for a page that had been written.)
 static u_int inv_gen=1;
 static u_int page_inv_gen[2048]; // last invalidation of each RDRAM page
-static u_int tlb_inv_gen; // last invalidation of a TLB-mapped page or write to the TLB
 
 static void stamp_page_invalidated(u_int page)
 {
   if(page<2048) page_inv_gen[page]=++inv_gen;
 }
 
-static void stamp_tlb_changed(void)
-{
-  tlb_inv_gen=++inv_gen;
-}
 
 #if COUNT_NOTCOMPILEDS
 static int notcompiledCount = 0;
@@ -2041,9 +2040,9 @@ void* ERET_new(void)
     }
 }
 
+static void invalidate_block_unmap(u_int block);
 static void TLBWI_new(int pcaddr, int count)
 {
-  stamp_tlb_changed();
   unsigned int i;
   UPDATE_COUNT_IN
   state->pcaddr = pcaddr;
@@ -2057,7 +2056,7 @@ static void TLBWI_new(int pcaddr, int count)
   {
     if(i<0x80000||i>0xBFFFF)
     {
-      invalidate_block(i);
+      invalidate_block_unmap(i);
       state->memory_map[i]=(uintptr_t)-1;
     }
   }
@@ -2065,7 +2064,7 @@ static void TLBWI_new(int pcaddr, int count)
   {
     if(i<0x80000||i>0xBFFFF)
     {
-      invalidate_block(i);
+      invalidate_block_unmap(i);
       state->memory_map[i]=(uintptr_t)-1;
     }
   }
@@ -2087,6 +2086,7 @@ static void TLBWI_new(int pcaddr, int count)
           state->memory_map[i]|=WRITE_PROTECT; // Write protect
         }else{
           assert(r4300->cp0.tlb.LUT_r[i]==r4300->cp0.tlb.LUT_w[i]);
+          stamp_page_invalidated(((r4300->cp0.tlb.LUT_w[i]&0xFFFFF000)-0x80000000)>>12); // stores through this page are not trapped
         }
         if(!using_tlb) DebugMessage(M64MSG_VERBOSE, "Enabled TLB");
         // Tell the dynamic recompiler to generate tlb lookup code
@@ -2108,6 +2108,7 @@ static void TLBWI_new(int pcaddr, int count)
           state->memory_map[i]|=WRITE_PROTECT; // Write protect
         }else{
           assert(r4300->cp0.tlb.LUT_r[i]==r4300->cp0.tlb.LUT_w[i]);
+          stamp_page_invalidated(((r4300->cp0.tlb.LUT_w[i]&0xFFFFF000)-0x80000000)>>12); // stores through this page are not trapped
         }
         if(!using_tlb) DebugMessage(M64MSG_VERBOSE, "Enabled TLB");
         // Tell the dynamic recompiler to generate tlb lookup code
@@ -2122,7 +2123,6 @@ static void TLBWI_new(int pcaddr, int count)
 
 static void TLBWR_new(int pcaddr, int count)
 {
-  stamp_tlb_changed();
   unsigned int i;
   UPDATE_COUNT_IN
   state->pcaddr = pcaddr;
@@ -2137,7 +2137,7 @@ static void TLBWR_new(int pcaddr, int count)
   {
     if(i<0x80000||i>0xBFFFF)
     {
-      invalidate_block(i);
+      invalidate_block_unmap(i);
       state->memory_map[i]=(uintptr_t)-1;
     }
   }
@@ -2145,7 +2145,7 @@ static void TLBWR_new(int pcaddr, int count)
   {
     if(i<0x80000||i>0xBFFFF)
     {
-      invalidate_block(i);
+      invalidate_block_unmap(i);
       state->memory_map[i]=(uintptr_t)-1;
     }
   }
@@ -2164,6 +2164,7 @@ static void TLBWR_new(int pcaddr, int count)
           state->memory_map[i]|=WRITE_PROTECT; // Write protect
         }else{
           assert(r4300->cp0.tlb.LUT_r[i]==r4300->cp0.tlb.LUT_w[i]);
+          stamp_page_invalidated(((r4300->cp0.tlb.LUT_w[i]&0xFFFFF000)-0x80000000)>>12); // stores through this page are not trapped
         }
         if(!using_tlb) DebugMessage(M64MSG_VERBOSE, "Enabled TLB");
         // Tell the dynamic recompiler to generate tlb lookup code
@@ -2185,6 +2186,7 @@ static void TLBWR_new(int pcaddr, int count)
           state->memory_map[i]|=WRITE_PROTECT; // Write protect
         }else{
           assert(r4300->cp0.tlb.LUT_r[i]==r4300->cp0.tlb.LUT_w[i]);
+          stamp_page_invalidated(((r4300->cp0.tlb.LUT_w[i]&0xFFFFF000)-0x80000000)>>12); // stores through this page are not trapped
         }
         if(!using_tlb) DebugMessage(M64MSG_VERBOSE, "Enabled TLB");
         // Tell the dynamic recompiler to generate tlb lookup code
@@ -2544,13 +2546,28 @@ static int block_rdram_pages(const struct ll_entry *head,u_int *first,u_int *las
   return 0;
 }
 
+// The mapping of a block reached through the TLB: 1 and its value without the flag bits when every page of the
+// block is mapped, and all by the same offset (what verify_dirty_cmp needs to compare it)
+static int block_tlb_map(const struct ll_entry *head,uintptr_t *map)
+{
+  const uintptr_t *memory_map=g_dev.r4300.new_dynarec_hot_state.memory_map;
+  u_int page=head->start>>12,last=(head->start+head->length-1)>>12;
+  uintptr_t v=memory_map[page];
+  if((intptr_t)v<(intptr_t)0) return 0;
+  while(page<last) if((memory_map[++page]<<2)!=(v<<2)) return 0;
+  *map=v<<2;
+  return 1;
+}
+
 // Returns 0 if the block still matches its copy. Called through verify_code on every entry to a dirty block.
 u_int verify_dirty(struct ll_entry * head)
 {
   u_int p;
   if(head->verified_gen) {
     u_int gen=head->verified_gen;
-    if(!(head->verified_tlb&&tlb_inv_gen>gen)) {
+    uintptr_t map;
+    if(head->verified_tlb&&!block_tlb_map(head,&map)) return head->vaddr; // not mapped now (as verify_dirty_cmp answers); still verified if it comes back at the same place
+    if(!head->verified_tlb||map==head->verified_map) {
       for(p=head->verified_first;p<=head->verified_last;p++) if(page_inv_gen[p]>gen) break;
       if(p>head->verified_last) return 0;
     }
@@ -2580,6 +2597,7 @@ u_int verify_dirty(struct ll_entry * head)
     head->verified_first=first;
     head->verified_last=last;
     head->verified_tlb=tlb;
+    if(tlb&&!block_tlb_map(head,&head->verified_map)) return 0; // (cannot happen: verify_dirty_cmp has just compared through it)
     head->verified_gen=inv_gen;
   }
   return 0;
@@ -3044,7 +3062,12 @@ static void invalidate_page(u_int page)
   }
 }
 
-static void invalidate_block_impl(u_int block)
+// unmap: the page leaves the TLB (TLBWI_new, TLBWR_new) and nothing was written. Its blocks become dirty, since a
+// link into them would skip the lookup that raises the refill exception, but the RDRAM pages stay as they are:
+// not stamped as written, and stores to them still trapped. A block that was verified is then still verified
+// when the page comes back at the same place (a refill handler that evicts entries at random, Conker's Bad Fur
+// Day: 6000 TLB writes a second).
+static void invalidate_block_impl(u_int block,int unmap)
 {
   u_int page;
   page=block^0x80000;
@@ -3091,9 +3114,10 @@ static void invalidate_block_impl(u_int block)
   invalidate_page(page);
   assert(first+5>page); // NB: this assumes MAXBLOCK<=4096 (4 pages)
   assert(last<page+5);
-  for(u_int q=first;q<=last;q++) stamp_page_invalidated(q);
-  stamp_page_invalidated(page);
-  if(block<0x80000||block>=0xC0000) stamp_tlb_changed();
+  if(!unmap) {
+    for(u_int q=first;q<=last;q++) stamp_page_invalidated(q);
+    stamp_page_invalidated(page);
+  }
   // Invalidate the adjacent pages if a block crosses a 4K boundary
   while(first<page) {
     invalidate_page(first);
@@ -3107,11 +3131,15 @@ static void invalidate_block_impl(u_int block)
   #endif
 
   // Don't trap writes
-  if(block<0x100000) {
+  if(unmap) {
+  }
+  else if(block<0x100000) {
     g_dev.r4300.cached_interp.invalid_code[block]=1;
   }
   // If there is a valid TLB entry for this page, remove write protect
-  if(block<0x100000&&g_dev.r4300.cp0.tlb.LUT_w[block]) {
+  if(unmap) {
+  }
+  else if(block<0x100000&&g_dev.r4300.cp0.tlb.LUT_w[block]) {
     assert(g_dev.r4300.cp0.tlb.LUT_r[block]==g_dev.r4300.cp0.tlb.LUT_w[block]);
     g_dev.r4300.new_dynarec_hot_state.memory_map[block]=((uintptr_t)g_dev.rdram.dram+(uintptr_t)((g_dev.r4300.cp0.tlb.LUT_w[block]&0xFFFFF000)-0x80000000)-(block<<12))>>2;
     u_int real_block=g_dev.r4300.cp0.tlb.LUT_w[block]>>12;
@@ -3128,7 +3156,14 @@ static void invalidate_block_impl(u_int block)
 void invalidate_block(u_int block)
 {
   jit_write_begin();
-  invalidate_block_impl(block);
+  invalidate_block_impl(block,0);
+  jit_write_end();
+}
+
+static void invalidate_block_unmap(u_int block)
+{
+  jit_write_begin();
+  invalidate_block_impl(block,1);
   jit_write_end();
 }
 
@@ -3140,7 +3175,7 @@ static void invalidate_all_pages(void)
   jit_write_begin();
   for(page=0;page<4096;page++)
     invalidate_page(page);
-  stamp_tlb_changed();
+  ++inv_gen;
   for(page=0;page<2048;page++)
     page_inv_gen[page]=inv_gen;
   for(page=0;page<1048576;page++)
@@ -8991,7 +9026,7 @@ void new_dynarec_init(void)
   int n;
   for(n=0x80000;n<0x80800;n++)
     g_dev.r4300.cached_interp.invalid_code[n]=1;
-  stamp_tlb_changed();
+  ++inv_gen;
   for(n=0;n<2048;n++)
     page_inv_gen[n]=inv_gen;
   for(n=0;n<65536;n++)
